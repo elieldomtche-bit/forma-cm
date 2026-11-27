@@ -69,13 +69,13 @@ const chiffres = s => String(s || "").replace(/\D/g, "");
 const $ = id => document.getElementById(id);
 const app = $("app");
 
+let jeton = null;
 async function api(path, options = {}) {
-  const r = await fetch(SB_URL + "/rest/v1/" + path, {
-    ...options,
-    headers: {apikey: SB_KEY, "Content-Type": "application/json", ...(options.headers || {})}
-  });
-  if (!r.ok) throw new Error("Erreur " + r.status);
-  return options.method === "POST" ? null : r.json();
+  const h = {apikey: SB_KEY, "Content-Type": "application/json", ...(options.headers || {})};
+  if (jeton) h.Authorization = "Bearer " + jeton;
+  const r = await fetch(SB_URL + "/rest/v1/" + path, {...options, headers: h});
+  if (!r.ok) throw new Error(String(r.status));
+  return options.method && options.method !== "GET" ? null : r.json();
 }
 
 function options(items, choisi, vide) {
@@ -217,11 +217,104 @@ function inscrire() {
   };
 }
 
+function admin() {
+  if (!jeton) {
+    app.innerHTML = `
+    <div class="panel">
+      <h2>Administration</h2>
+      <form id="login" novalidate>
+        <label for="am">E-mail</label>
+        <input id="am" type="email" autocomplete="username">
+        <label for="ap">Mot de passe</label>
+        <input id="ap" type="password" autocomplete="current-password">
+        <button class="btn" type="submit">Se connecter</button>
+        <div id="aerr"></div>
+      </form>
+    </div>`;
+    $("login").onsubmit = async e => {
+      e.preventDefault();
+      try {
+        const r = await fetch(SB_URL + "/auth/v1/token?grant_type=password", {
+          method: "POST",
+          headers: {apikey: SB_KEY, "Content-Type": "application/json"},
+          body: JSON.stringify({email: $("am").value.trim(), password: $("ap").value})
+        });
+        if (!r.ok) throw 0;
+        jeton = (await r.json()).access_token;
+        admin();
+      } catch (err) {
+        $("aerr").innerHTML = `<div class="msg err">Connexion refusée. Vérifiez l’e-mail et le mot de passe.</div>`;
+      }
+    };
+    return;
+  }
+  demandes();
+}
+
+async function demandes() {
+  app.innerHTML = `<h2>Demandes en attente</h2><p>Chargement…</p>`;
+  let d;
+  try {
+    d = await api("demandes_inscription?select=*&statut=eq.en_attente&order=created_at.desc");
+  } catch (e) {
+    jeton = null;
+    app.innerHTML = `<div class="msg err">Session expirée ou accès refusé. Reconnectez-vous.</div><button class="btn" onclick="admin()">Se connecter</button>`;
+    return;
+  }
+  let html = `<h2>Demandes en attente (${d.length})</h2>`;
+  if (!d.length) html += `<div class="note">Aucune demande à examiner.</div>`;
+  html += d.map((x, i) => `
+    <article class="centre" id="d${i}">
+      <h3>${esc(x.nom_centre)}</h3>
+      <p>📍 ${esc(x.adresse_quartier)}</p>
+      <p>📞 ${esc(x.telephone)}${x.email ? " · ✉️ " + esc(x.email) : ""}</p>
+      <p>${esc(x.formations)}</p>
+      <p>${x.documents_disponibles ? "📄 Documents disponibles" : "⚠️ Pas de documents annoncés"}</p>
+      <label>Quartier</label>
+      <select class="q">${options(QUARTIERS, "", "Choisir le quartier")}</select>
+      <label>Domaine</label>
+      <select class="dm">${options(DOMAINES, "", "Choisir le domaine")}</select>
+      <div class="actions">
+        <button class="btn" data-ok="${i}">Approuver</button>
+        <button class="btn sec" data-no="${i}">Refuser</button>
+      </div>
+      <div class="r"></div>
+    </article>`).join("");
+  html += `<button class="lien" id="sortir">Se déconnecter</button>`;
+  app.innerHTML = html;
+  $("sortir").onclick = () => { jeton = null; aller("accueil"); };
+
+  const marquer = (x, statut) => api("demandes_inscription?id=eq." + x.id, {
+    method: "PATCH", headers: {Prefer: "return=minimal"}, body: JSON.stringify({statut})
+  });
+  app.querySelectorAll("[data-ok]").forEach(b => b.onclick = async () => {
+    const x = d[b.dataset.ok], carte = $("d" + b.dataset.ok);
+    const q = carte.querySelector(".q").value, dm = carte.querySelector(".dm").value;
+    const r = carte.querySelector(".r");
+    if (!q || !dm) { r.innerHTML = `<div class="msg err">Choisissez le quartier et le domaine.</div>`; return; }
+    b.disabled = true;
+    try {
+      await api("centres", {method: "POST", headers: {Prefer: "return=minimal"}, body: JSON.stringify({
+        nom: x.nom_centre, ville: "Douala", quartier: q, domaine: dm, description: x.formations,
+        telephone: x.telephone, whatsapp: x.telephone, email: x.email, verifie: true})});
+      await marquer(x, "approuvee");
+      carte.innerHTML = `<div class="msg ok">${esc(x.nom_centre)} approuvé et publié.</div>`;
+    } catch (e) { b.disabled = false; r.innerHTML = `<div class="msg err">Échec de l’approbation. Réessayez.</div>`; }
+  });
+  app.querySelectorAll("[data-no]").forEach(b => b.onclick = async () => {
+    const x = d[b.dataset.no], carte = $("d" + b.dataset.no);
+    try {
+      await marquer(x, "refusee");
+      carte.innerHTML = `<div class="msg err">${esc(x.nom_centre)} refusé.</div>`;
+    } catch (e) { carte.querySelector(".r").innerHTML = `<div class="msg err">Échec. Réessayez.</div>`; }
+  });
+}
+
 function route() {
   const page = location.hash.slice(1) || "accueil";
   marquerNav(page);
   window.scrollTo(0, 0);
-  ({accueil, resultats, inscrire}[page] || accueil)();
+  ({accueil, resultats, inscrire, admin}[page] || accueil)();
 }
 window.addEventListener("hashchange", route);
 route();
